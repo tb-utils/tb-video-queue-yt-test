@@ -279,7 +279,7 @@
   <div class="app">
     <h1>TB Video Queue — YT Test</h1>
     <div id="previewLink"></div>
-    <div class="meta">App updated: 2026-12-16 · Spotify episode support: experimental</div>
+    <div class="meta">App updated: 2026-12-18 · Spotify episode support: experimental</div>
 
     <p class="hint">
       Copy a YouTube or Spotify episode URL, then press <strong>Ctrl+V</strong> on this page,
@@ -421,6 +421,7 @@
       let ytLoadedKey = null;
       let ytGeneration = 0;
       let ytStarted = false;
+      let ytCompletionHandled = false;
       let ytBlocked = false;
       let ytRetryOnReturn = false;
       const ADVANCE_LOG_KEY = "tbVideoQueue.advanceLog.v1";
@@ -431,6 +432,7 @@
       let spotifyApiLoading = false;
       let spotifyPendingKey = null;
       let spotifyEndHandledForKey = null;
+      let spotifyReplayCandidate = null;
       let spotifyLoadedKey = null;
       let spotifyLastPositionSeconds = 0;
       let spotifyResumeOnReadySeconds = 0;
@@ -454,6 +456,7 @@
       let spotifyLastLoggedState = null;
 
       function resetSpotifyStartup() {
+        spotifyReplayCandidate = null;
         spotifyReady = false;
         spotifyStarted = false;
         spotifyStartRequestedAt = null;
@@ -667,13 +670,16 @@
 
         if (activeKey === ytLoadedKey && ytPlayer && ytPlayer.getCurrentTime) {
           try {
-            setPlaybackPosition(activeKey, ytPlayer.getCurrentTime());
+            if (!ytCompletionHandled && ytPlayer.getPlayerState() !== YT.PlayerState.ENDED) {
+              setPlaybackPosition(activeKey, ytPlayer.getCurrentTime());
+            }
           } catch {}
           return;
         }
 
         if (
           activeKey === spotifyLoadedKey &&
+          spotifyEndHandledForKey !== activeKey &&
           spotifyLastPositionSeconds > 0 &&
           spotifyResumeGuardKey !== activeKey
         ) {
@@ -1121,6 +1127,7 @@
           };
 
           q.push(item);
+          logAdvance("queue_append", { key, index: q.length - 1, queueLength: q.length });
           sel = q.length - 1;
           finalIndex = sel;
           added++;
@@ -1445,6 +1452,7 @@
         ytLoadedKey = null;
         ytPendingKey = null;
         ytStarted = false;
+        ytCompletionHandled = false;
         ytBlocked = false;
         ytRetryOnReturn = false;
         try { if (player) player.destroy(); } catch {}
@@ -1528,6 +1536,7 @@
 
       function next() {
         if (!q.length) {
+          logAdvance("advance_stopped", { reason: "empty_queue", queueLength: 0 });
           return;
         }
 
@@ -1537,6 +1546,8 @@
           logAdvance("advance", { from: activeKey, to: itemKey(q[index + 1]), index: index + 1 });
           play(index + 1);
         } else {
+          logAdvance("advance_stopped", { reason: index < 0 ? "active_item_missing" : "end_of_queue",
+            index, queueLength: q.length });
           setStatus("Reached the end of the queue.");
         }
       }
@@ -1589,15 +1600,29 @@
       // Do not infer completion from position or elapsed time.
       function checkYouTubeEnd(player, generation, key, source) {
         if (generation !== ytGeneration || player !== ytPlayer ||
-            key !== activeKey || key !== ytLoadedKey || !ytStarted) return;
+            key !== activeKey || key !== ytLoadedKey || !ytStarted || ytCompletionHandled) return;
         try {
           if (player.getPlayerState() !== YT.PlayerState.ENDED) return;
         } catch { return; }
-        ytLoadedKey = null; // Consume completion exactly once, before advancing.
+        // Keep the current iframe identifiable after completion: native Replay
+        // can start another playback cycle without calling the app's play().
+        ytCompletionHandled = true;
         ytStarted = false;
         removePlaybackPosition(key);
         logAdvance("youtube_ended", { key, source });
         next();
+      }
+
+      function markYouTubePlaying(player, source) {
+        // Validate the current state rather than trusting a delayed PLAYING event.
+        if (ytCompletionHandled) {
+          if (player.getPlayerState() !== YT.PlayerState.PLAYING) return;
+          ytCompletionHandled = false;
+          logAdvance("youtube_replay", { key: ytLoadedKey, source });
+          setStatus("");
+        }
+        ytStarted = true;
+        ytBlocked = false;
       }
 
       function checkYouTubePlayback(source) {
@@ -1605,11 +1630,11 @@
         const player = ytPlayer;
         try {
           const state = player.getPlayerState();
-          if (state === YT.PlayerState.PLAYING) ytStarted = true;
+          if (state === YT.PlayerState.PLAYING) markYouTubePlaying(player, source);
           if (state === YT.PlayerState.ENDED) {
             checkYouTubeEnd(player, ytGeneration, ytLoadedKey, source);
           } else if (source === "foreground" && !document.hidden &&
-                     !ytStarted && !ytBlocked && !ytRetryOnReturn &&
+                     !ytStarted && !ytCompletionHandled && !ytBlocked && !ytRetryOnReturn &&
                      (state === YT.PlayerState.UNSTARTED || state === YT.PlayerState.CUED)) {
             // One retry for an unstarted request, never for a paused video or
             // an explicit autoplay-policy rejection.
@@ -1691,8 +1716,7 @@
               if (!isCurrent(event)) return;
               logAdvance("youtube_state", { key, state: event.data });
               if (event.data === YT.PlayerState.PLAYING) {
-                ytStarted = true;
-                ytBlocked = false;
+                try { markYouTubePlaying(event.target, "event"); } catch {}
               }
               if (event.data === YT.PlayerState.PAUSED || event.data === YT.PlayerState.BUFFERING) {
                 saveActivePlaybackPosition();
@@ -1889,6 +1913,31 @@
             isBuffering
           );
 
+          // After completion, keep listening to the same controller. Require
+          // two plausible advancing reports away from the end before accepting
+          // a native replay, rather than trusting a single reconnect/seek report.
+          if (spotifyEndHandledForKey === key) {
+            const now = Date.now();
+            const candidate = spotifyReplayCandidate;
+            const eligible = data.isPaused === false && data.isBuffering === false &&
+              Number.isFinite(position) && position >= 0 && Number.isFinite(duration) &&
+              duration > 0 && position < duration - Math.min(SPOTIFY_END_APPROACH_WINDOW_MS, duration / 2);
+            if (!eligible) {
+              spotifyReplayCandidate = null;
+              return;
+            }
+            spotifyReplayCandidate = { position, duration, now };
+            if (!candidate || candidate.duration !== duration || position <= candidate.position ||
+                position - candidate.position > now - candidate.now + SPOTIFY_PROGRESS_TOLERANCE_MS) return;
+            spotifyEndHandledForKey = null;
+            spotifyReplayCandidate = null;
+            spotifyPreviousUpdatePositionMs = candidate.position;
+            spotifyPreviousDurationMs = candidate.duration;
+            spotifyPreviousUpdateAtMs = candidate.now;
+            logAdvance("spotify_replay", { key, generation, positionMs: position });
+            setStatus("");
+          }
+
           // Spotify does not expose a dedicated "ended" event. To avoid false
           // completion after reconnects or large seeks, only accept an end update
           // when the immediately preceding update was already near the end and
@@ -1975,7 +2024,8 @@
             ) {
               removePlaybackPosition(endedKey);
               spotifyLastPositionSeconds = 0;
-              spotifyLoadedKey = null;
+              spotifyReplayCandidate = null;
+              spotifyPreviousDurationMs = null;
               spotifyResumeGuardKey = null;
               spotifyResumeGuardTargetSeconds = 0;
               spotifySeekAfterStartPending = false;

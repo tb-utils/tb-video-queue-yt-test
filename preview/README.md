@@ -2,7 +2,7 @@
 
 Experimental test version of **TB Video Queue**.
 
-App updated: **2026-12-16**  
+App updated: **2026-12-18**  
 Last checked with YouTube: **2026-11-18**  
 Spotify episode support: **experimental**
 
