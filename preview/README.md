@@ -2,7 +2,7 @@
 
 Experimental test version of **TB Video Queue**.
 
-App updated: **2026-12-18**  
+App updated: **2026-12-23**  
 Last checked with YouTube: **2026-11-18**  
 Spotify episode support: **experimental**
 
@@ -128,6 +128,8 @@ Spotify reconnect/resume behavior remains experimental, and Spotify-side playbac
 ### Playback troubleshooting
 
 Browser background execution and autoplay restrictions can delay or prevent automatic playback. If playback does not start, bring the page to the foreground and, if necessary, press Play. Recreating an embedded player may reset player-local settings such as playback rate.
+
+If playback fails to start, the app automatically attempts to recover by retrying the playback request or recreating the embedded player. Automatic retries are limited and do not skip queue items. These recovery attempts may themselves be delayed or prevented by browser background execution restrictions.
 
 #### Browser settings for background playback
 

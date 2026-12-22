@@ -279,7 +279,7 @@
   <div class="app">
     <h1>TB Video Queue — YT Test</h1>
     <div id="previewLink"></div>
-    <div class="meta">App updated: 2026-12-18 · Spotify episode support: experimental</div>
+    <div class="meta">App updated: 2026-12-23 · Spotify episode support: experimental</div>
 
     <p class="hint">
       Copy a YouTube or Spotify episode URL, then press <strong>Ctrl+V</strong> on this page,
@@ -379,6 +379,10 @@
       const SPOTIFY_DEBUG_LOG_LIMIT = 200;
       const SPOTIFY_DEBUG_UPDATE_INTERVAL_MS = 5000;
       const POSITION_SAVE_INTERVAL_MS = 5000;
+      const STARTUP_TIMEOUT_MS = 60000;
+      const STARTUP_WATCHDOG_POLL_MS = 3000;
+      const STARTUP_HEARTBEAT_MS = 30000;
+      const STARTUP_MAX_RETRIES = 2;
       const RESUME_REWIND_SECONDS = 5;
       const SPOTIFY_END_THRESHOLD_MS = 500;
       const SPOTIFY_END_APPROACH_WINDOW_MS = 15000;
@@ -423,7 +427,8 @@
       let ytStarted = false;
       let ytCompletionHandled = false;
       let ytBlocked = false;
-      let ytRetryOnReturn = false;
+      let ytResumeGuardTargetSeconds = 0;
+      let startupWatch = null;
       const ADVANCE_LOG_KEY = "tbVideoQueue.advanceLog.v1";
 
       // Spotify player state
@@ -448,22 +453,14 @@
       let spotifyPreviousDurationMs = null;
       let spotifyReady = false;
       let spotifyStarted = false;
-      let spotifyStartRequestedAt = null;
-      let spotifyStartRetried = false;
-      let spotifyStartupBuffering = false;
       let spotifyStartupPauseObserved = false;
-      let spotifyForegroundRecovery = false;
       let spotifyLastLoggedState = null;
 
       function resetSpotifyStartup() {
         spotifyReplayCandidate = null;
         spotifyReady = false;
         spotifyStarted = false;
-        spotifyStartRequestedAt = null;
-        spotifyStartRetried = false;
-        spotifyStartupBuffering = false;
         spotifyStartupPauseObserved = false;
-        spotifyForegroundRecovery = false;
         spotifyLastLoggedState = null;
         spotifyPreviousDurationMs = null;
       }
@@ -670,8 +667,14 @@
 
         if (activeKey === ytLoadedKey && ytPlayer && ytPlayer.getCurrentTime) {
           try {
-            if (!ytCompletionHandled && ytPlayer.getPlayerState() !== YT.PlayerState.ENDED) {
-              setPlaybackPosition(activeKey, ytPlayer.getCurrentTime());
+            if (ytStarted && !ytCompletionHandled && ytPlayer.getPlayerState() !== YT.PlayerState.ENDED) {
+              const position = ytPlayer.getCurrentTime();
+              // A failed startup must not overwrite the saved resume point.
+              if (ytResumeGuardTargetSeconds > 0) {
+                if (position + 2 < ytResumeGuardTargetSeconds) return;
+                ytResumeGuardTargetSeconds = 0;
+              }
+              setPlaybackPosition(activeKey, position);
             }
           } catch {}
           return;
@@ -680,6 +683,7 @@
         if (
           activeKey === spotifyLoadedKey &&
           spotifyEndHandledForKey !== activeKey &&
+          spotifyStarted &&
           spotifyLastPositionSeconds > 0 &&
           spotifyResumeGuardKey !== activeKey
         ) {
@@ -1454,11 +1458,12 @@
         ytStarted = false;
         ytCompletionHandled = false;
         ytBlocked = false;
-        ytRetryOnReturn = false;
+        ytResumeGuardTargetSeconds = 0;
         try { if (player) player.destroy(); } catch {}
       }
 
       function clearPlayer() {
+        stopStartupWatch("player_cleared");
         destroyYouTubePlayer();
 
         // Invalidate old callbacks before disposing of the controller.
@@ -1512,8 +1517,10 @@
         spotifyPendingKey = null;
         cur = index;
         sel = index;
+        stopStartupWatch("new_play_request");
         activeKey = nextKey;
         logAdvance("play_request", { key: nextKey, index });
+        beginStartupWatch(item);
 
         saveCurrentIndex();
         render();
@@ -1608,6 +1615,7 @@
         // can start another playback cycle without calling the app's play().
         ytCompletionHandled = true;
         ytStarted = false;
+        ytResumeGuardTargetSeconds = 0;
         removePlaybackPosition(key);
         logAdvance("youtube_ended", { key, source });
         next();
@@ -1623,6 +1631,7 @@
         }
         ytStarted = true;
         ytBlocked = false;
+        stopStartupWatch("playing", ytLoadedKey);
       }
 
       function checkYouTubePlayback(source) {
@@ -1633,55 +1642,145 @@
           if (state === YT.PlayerState.PLAYING) markYouTubePlaying(player, source);
           if (state === YT.PlayerState.ENDED) {
             checkYouTubeEnd(player, ytGeneration, ytLoadedKey, source);
-          } else if (source === "foreground" && !document.hidden &&
-                     !ytStarted && !ytCompletionHandled && !ytBlocked && !ytRetryOnReturn &&
-                     (state === YT.PlayerState.UNSTARTED || state === YT.PlayerState.CUED)) {
-            // One retry for an unstarted request, never for a paused video or
-            // an explicit autoplay-policy rejection.
-            ytRetryOnReturn = true;
-            logAdvance("youtube_start_retry", { state });
-            player.playVideo();
           }
         } catch {}
       }
 
-      function checkSpotifyStartup() {
-        // Spotify has no synchronous player-state query. Only retry a ready
-        // controller for which no playback or pause evidence has arrived.
-        // Never try to infer completion from elapsed time or visibility.
-        if (!spotifyForegroundRecovery || document.hidden || !spotifyController || !spotifyReady ||
-            !spotifyLoadedKey || spotifyLoadedKey !== activeKey ||
-            spotifyStarted || spotifyStartRetried || spotifyStartupBuffering ||
-            spotifyStartupPauseObserved || spotifyStartRequestedAt === null ||
-            Date.now() - spotifyStartRequestedAt < 3000) return;
-        spotifyStartRetried = true;
-        logAdvance("spotify_start_retry", { key: activeKey, generation: spotifyControllerGeneration });
-        try { spotifyController.play(); } catch (error) {
-          logAdvance("spotify_play_error", { message: String(error) });
+      // -----------------------------------------------------------------------
+      // Playback startup watchdog / page lifecycle diagnostics
+      // -----------------------------------------------------------------------
+
+      function beginStartupWatch(item) {
+        const now = Date.now();
+        startupWatch = {
+          key: itemKey(item), provider: item.provider, since: now,
+          lastTick: now, lastHeartbeat: now, retries: 0, phase: "loading"
+        };
+        logAdvance("watchdog_begin", { key: startupWatch.key, provider: item.provider });
+      }
+
+      function startupReady(key) {
+        if (!startupWatch || startupWatch.key !== key) return;
+        startupWatch.phase = "starting";
+        startupWatch.since = Date.now();
+      }
+
+      function stopStartupWatch(reason, key = null) {
+        if (!startupWatch || (key !== null && startupWatch.key !== key)) return;
+        const watch = startupWatch;
+        startupWatch = null;
+        logAdvance("watchdog_stop", { key: watch.key, reason, retries: watch.retries,
+          tickGapMs: Date.now() - watch.lastTick });
+      }
+
+      function checkStartupWatchdog(source = "poll") {
+        const watch = startupWatch;
+        if (!watch) return;
+        const index = q.findIndex(item => itemKey(item) === watch.key);
+        if (watch.key !== activeKey || index < 0) {
+          stopStartupWatch("item_changed");
+          return;
+        }
+
+        const now = Date.now();
+        const tickGapMs = now - watch.lastTick;
+        watch.lastTick = now;
+        let state = null;
+        let ready = false;
+
+        if (watch.provider === "youtube") {
+          if (ytBlocked) { stopStartupWatch("autoplay_blocked"); return; }
+          if (ytStarted || ytCompletionHandled) { stopStartupWatch("playing_or_ended"); return; }
+          ready = ytLoadedKey === watch.key && ytReady && !!ytPlayer;
+          if (ready) {
+            try { state = ytPlayer.getPlayerState(); } catch {}
+            if (state === YT.PlayerState.PLAYING) {
+              markYouTubePlaying(ytPlayer, source);
+              return;
+            }
+            if (state === YT.PlayerState.PAUSED || state === YT.PlayerState.ENDED) {
+              stopStartupWatch(state === YT.PlayerState.PAUSED ? "paused" : "ended");
+              return;
+            }
+          }
+        } else if (watch.provider === "spotify") {
+          if (spotifyStarted || spotifyEndHandledForKey === watch.key) {
+            stopStartupWatch("playing_or_ended"); return;
+          }
+          if (spotifyStartupPauseObserved) { stopStartupWatch("pause_reported"); return; }
+          ready = spotifyLoadedKey === watch.key && spotifyReady && !!spotifyController;
+          state = spotifyLastLoggedState;
+        }
+
+        const elapsedMs = now - watch.since;
+        if (now - watch.lastHeartbeat >= STARTUP_HEARTBEAT_MS ||
+            tickGapMs >= STARTUP_HEARTBEAT_MS) {
+          watch.lastHeartbeat = now;
+          logAdvance("watchdog_tick", { key: watch.key, provider: watch.provider,
+            phase: watch.phase, elapsedMs, tickGapMs, ready, state,
+            retries: watch.retries, source });
+        }
+        if (elapsedMs < STARTUP_TIMEOUT_MS) return;
+
+        if (watch.retries >= STARTUP_MAX_RETRIES) {
+          stopStartupWatch("retry_limit");
+          setStatus("Playback did not start. Select the current item and press Play to retry.");
+          return;
+        }
+
+        watch.retries++;
+        watch.since = now;
+        const retryPlay = watch.retries === 1 && ready &&
+          (watch.provider === "spotify" ||
+           [YT.PlayerState.UNSTARTED, YT.PlayerState.CUED, YT.PlayerState.BUFFERING].includes(state));
+        try {
+          if (retryPlay) {
+            logAdvance(watch.provider + "_retry", { key: watch.key, state,
+              attempt: watch.retries, elapsedMs, source });
+            if (watch.provider === "youtube") ytPlayer.playVideo();
+            else spotifyController.play();
+          } else {
+            // Retry the same active item by key without changing selection,
+            // advancing the queue, or resetting the watchdog retry budget.
+            watch.phase = "loading";
+            logAdvance(watch.provider + "_recreate", { key: watch.key, state,
+              attempt: watch.retries, elapsedMs, source });
+            if (watch.provider === "youtube") playYouTube(index);
+            else playSpotify(index);
+          }
+        } catch (error) {
+          logAdvance("watchdog_error", { key: watch.key, message: String(error) });
         }
       }
 
       function checkForegroundPlayback(source) {
         if (document.hidden) return;
         logAdvance("foreground", { source });
-        if (activeKey && activeKey.startsWith("spotify:") && !spotifyStarted) {
-          spotifyForegroundRecovery = true;
-        }
-        checkYouTubePlayback(source === "poll" ? "poll" : "foreground");
-        // Also allow a delayed startup check after the foreground event, if
-        // the original request was too recent when focus returned.
-        checkSpotifyStartup();
+        checkYouTubePlayback("foreground");
+        checkStartupWatchdog(source);
       }
 
       setInterval(() => {
         checkYouTubePlayback("poll");
-        checkSpotifyStartup();
-      }, 3000);
+        checkStartupWatchdog();
+      }, STARTUP_WATCHDOG_POLL_MS);
+
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden) checkForegroundPlayback("visibilitychange");
+        if (document.hidden) logAdvance("page_hidden");
+        else checkForegroundPlayback("visibilitychange");
+      });
+      document.addEventListener("freeze", () => {
+        logAdvance("page_frozen");
+        saveActivePlaybackPosition();
+      });
+      document.addEventListener("resume", () => {
+        logAdvance("page_resumed");
+        checkYouTubePlayback("resume");
+        checkStartupWatchdog("resume");
       });
       window.addEventListener("focus", () => checkForegroundPlayback("focus"));
       window.addEventListener("pageshow", () => checkForegroundPlayback("pageshow"));
+      logAdvance(document.wasDiscarded === true ? "page_discarded" : "page_loaded");
 
       function createYouTubePlayer(item) {
         e.playerHost.innerHTML = '<div id="player"></div>';
@@ -1693,6 +1792,7 @@
         const resumeAt = getResumePosition(item);
         const generation = ++ytGeneration;
         ytLoadedKey = key;
+        ytResumeGuardTargetSeconds = resumeAt;
         logAdvance("youtube_controller_create", { key, generation });
         const isCurrent = event => generation === ytGeneration &&
           event.target === ytPlayer && key === activeKey && key === ytLoadedKey;
@@ -1702,7 +1802,9 @@
           events: {
             onReady: event => {
               if (!isCurrent(event)) return;
+              if (ytReady) return;
               ytReady = true;
+              startupReady(key);
               if (resumeAt > 0) {
                 try { event.target.seekTo(resumeAt, true); } catch {}
               }
@@ -1718,6 +1820,14 @@
               if (event.data === YT.PlayerState.PLAYING) {
                 try { markYouTubePlaying(event.target, "event"); } catch {}
               }
+              if (event.data === YT.PlayerState.PAUSED) {
+                // Do not override a manual pause, including during startup.
+                try {
+                  if (event.target.getPlayerState() === YT.PlayerState.PAUSED) {
+                    stopStartupWatch("paused", key);
+                  }
+                } catch {}
+              }
               if (event.data === YT.PlayerState.PAUSED || event.data === YT.PlayerState.BUFFERING) {
                 saveActivePlaybackPosition();
               }
@@ -1728,11 +1838,13 @@
             onAutoplayBlocked: event => {
               if (!isCurrent(event)) return;
               ytBlocked = true;
+              stopStartupWatch("autoplay_blocked", key);
               logAdvance("youtube_autoplay_blocked", { key });
               setStatus("YouTube autoplay was blocked. Press Play in the embedded player to start.");
             },
             onError: event => {
               if (!isCurrent(event)) return;
+              stopStartupWatch("player_error", key);
               saveActivePlaybackPosition();
               logAdvance("youtube_error", { key, code: event.data });
               setStatus(`YouTube Player error: ${event.data}`);
@@ -1842,7 +1954,7 @@
             } catch {}
           }
 
-          spotifyStartRequestedAt = Date.now();
+          startupReady(key);
           logAdvance("spotify_start_request", { key, generation });
           try {
             controller.play();
@@ -1860,6 +1972,7 @@
           }
 
           spotifyStarted = true;
+          stopStartupWatch("playing", key);
           logAdvance("spotify_started", { key, generation });
           appendSpotifyDebugLog("playback_started", { key, generation });
 
@@ -1895,9 +2008,14 @@
 
           // A playing update is evidence of startup even if playback_started
           // was missed. A paused report is ambiguous, so do not auto-retry it.
-          if (data.isPaused === false && data.isBuffering === false) spotifyStarted = true;
-          if (data.isPaused === true) spotifyStartupPauseObserved = true;
-          spotifyStartupBuffering = isBuffering;
+          if (data.isPaused === false && data.isBuffering === false) {
+            spotifyStarted = true;
+            stopStartupWatch("playing", key);
+          }
+          if (data.isPaused === true) {
+            spotifyStartupPauseObserved = true;
+            stopStartupWatch("pause_reported", key);
+          }
           const state = `${data.isPaused}:${data.isBuffering}`;
           if (state !== spotifyLastLoggedState) {
             spotifyLastLoggedState = state;
