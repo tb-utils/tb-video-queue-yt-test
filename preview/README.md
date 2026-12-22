@@ -129,6 +129,25 @@ Spotify reconnect/resume behavior remains experimental, and Spotify-side playbac
 
 Browser background execution and autoplay restrictions can delay or prevent automatic playback. If playback does not start, bring the page to the foreground and, if necessary, press Play. Recreating an embedded player may reset player-local settings such as playback rate.
 
+#### Browser settings for background playback
+
+Browsers may throttle, freeze, or discard background tabs to reduce CPU usage, memory usage, or power consumption. This can interrupt playback, prevent automatic queue advance, or cause the app to reload when the tab is brought back to the foreground.
+
+If you experience these problems, consider the following browser settings.
+
+For Brave (the browser used by the developer for testing):
+
+- Open `brave://settings/system`.
+- Add the hostname of the site hosting the app to `Always keep these sites active` to exclude the site from Memory Saver (e.g., `tb-utils.github.io` when using the version hosted on GitHub Pages by tb-utils).
+- Disable `Energy Saver` if enabled.
+- If necessary, open `brave://discards` and disable `Auto Discardable` for the app's tab. This is a per-tab setting and may need to be reapplied when the tab is reopened.
+
+Similar settings may be available in other Chromium-based browsers.
+
+These settings may improve background playback reliability, but they do not guarantee uninterrupted playback or automatic queue advance.
+
+#### Diagnostic log
+
 For troubleshooting, the app keeps up to 200 recent playback and queue-transition events in the browser's local storage (`tbVideoQueue.advanceLog.v1`). To copy the log in a Chromium-based browser, open the developer tools Console and run:
 
 ```javascript
