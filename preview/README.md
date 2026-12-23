@@ -2,7 +2,7 @@
 
 Experimental test version of **TB Video Queue**.
 
-App updated: **2026-12-23**  
+App updated: **2026-12-23 (rev. 2)**  
 Last checked with YouTube: **2026-11-18**  
 Spotify episode support: **experimental**
 
@@ -107,7 +107,7 @@ When the app starts, saved playback positions for items that are no longer in th
 
 YouTube and Spotify use different end-detection methods.
 
-For YouTube, the app relies on the official YouTube IFrame Player API and advances the queue when the player reports `YT.PlayerState.ENDED`. The app does not infer YouTube completion from playback-position jumps or network-interruption duration.
+For YouTube, the app relies on the official YouTube IFrame Player API and advances the queue when the player reports `YT.PlayerState.ENDED` for the current video after playback has been confirmed. The app does not infer YouTube completion from playback-position jumps or network-interruption duration.
 
 For Spotify episodes, end detection is best-effort because the Spotify IFrame API exposes playback state updates rather than a dedicated ended event. The app automatically advances only when all of the following conditions are satisfied for the current Spotify controller:
 
@@ -128,6 +128,8 @@ Spotify reconnect/resume behavior remains experimental, and Spotify-side playbac
 ### Playback troubleshooting
 
 Browser background execution and autoplay restrictions can delay or prevent automatic playback. If playback does not start, bring the page to the foreground and, if necessary, press Play. Recreating an embedded player may reset player-local settings such as playback rate.
+
+When one YouTube video finishes and the next item is also a YouTube video, the app reuses the existing embedded player to reduce startup delays.
 
 If playback fails to start, the app automatically attempts to recover by retrying the playback request or recreating the embedded player. Automatic retries are limited and do not skip queue items. These recovery attempts may themselves be delayed or prevented by browser background execution restrictions.
 
